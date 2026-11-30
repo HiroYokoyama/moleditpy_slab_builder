@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import math
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -420,8 +419,6 @@ class SlabBuilderDialog(QDialog):
             orthogonal_c=self.orthogonal_check.isChecked(),
         )
         repeats = [spin.value() for spin in self.repeat_spins]
-        if len(built.atoms) * math.prod(repeats) > slab_module.MAX_SLAB_ATOMS:
-            raise ValueError("The slab supercell exceeds the 100,000 atom limit.")
         return make_supercell(built, repeats)
 
     def update_preview(self, *_args) -> None:
