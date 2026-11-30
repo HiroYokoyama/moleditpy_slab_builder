@@ -87,6 +87,28 @@ def test_supercell_multiplies_the_slab(dialog):
     assert len(dialog._slab.atoms) == 2 * before
 
 
+def _set_spins_blocked(dialog, layers, repeats):
+    spins = [dialog.layers_spin, *dialog.repeat_spins]
+    for spin, value in zip(spins, [layers, *repeats]):
+        spin.blockSignals(True)
+        spin.setValue(value)
+        spin.blockSignals(False)
+
+
+def test_supercell_over_the_atom_limit_is_refused(dialog):
+    _set_spins_blocked(dialog, 20, (20, 20, 20))
+    dialog.update_preview()
+    assert dialog._slab is None
+    assert not dialog.save_button.isEnabled()
+    assert "100,000" in dialog.summary_label.text()
+
+
+def test_build_slab_raises_over_the_atom_limit(dialog):
+    _set_spins_blocked(dialog, 20, (20, 20, 20))
+    with pytest.raises(ValueError, match="100,000"):
+        dialog.build_slab()
+
+
 def test_miller_indices_change_the_surface(dialog):
     area_001 = sl.surface_area(dialog._slab)
     dialog.miller_spins[0].setValue(1)  # (1 0 1)
