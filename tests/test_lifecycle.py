@@ -194,3 +194,26 @@ def test_lookup_skips_a_window_holding_no_structure(qapp):
 def test_lookup_skips_a_none_window(qapp):
     manager = types.SimpleNamespace(plugin_windows={"CIF Viewer": {"p": None}})
     assert find_cif_viewer_widget(_HostWindow(manager)) is None
+
+
+class _CifViewerApi:
+    api_version = 1
+
+    def __init__(self, structure):
+        self._structure = structure
+
+    def structure(self):
+        return self._structure
+
+
+def test_cif_viewer_public_api_is_preferred():
+    from types import SimpleNamespace
+
+    structure = object()
+    stale = SimpleNamespace(structure=object())
+    window = SimpleNamespace(
+        moleditpy_cif_viewer=_CifViewerApi(structure),
+        plugin_manager=SimpleNamespace(plugin_windows={"CIF Viewer": {"cif_viewer_panel": stale}}),
+    )
+    assert find_cif_viewer_widget(window).structure is structure
+    assert find_cif_viewer_widget(SimpleNamespace(moleditpy_cif_viewer=_CifViewerApi(None))) is None
