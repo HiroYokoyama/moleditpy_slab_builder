@@ -4,6 +4,7 @@
 ![Test Coverage](https://img.shields.io/badge/coverage->90%25-green)
 [![GitHub tag](https://img.shields.io/github/v/tag/HiroYokoyama/moleditpy_slab_builder?label=version)](https://github.com/HiroYokoyama/moleditpy_slab_builder/tags)
 [![GitHub Downloads](https://img.shields.io/github/downloads/HiroYokoyama/moleditpy_slab_builder/total)](https://github.com/HiroYokoyama/moleditpy_slab_builder/releases)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25159105.svg)](https://doi.org/10.5281/zenodo.25159105)
 
 A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin that
 cuts a **surface slab** from a bulk crystal and writes it back out as a CIF, ready
