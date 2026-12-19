@@ -8,7 +8,9 @@ Guidance for Claude Code working in this repository.
 bulk crystal: Miller (or Miller-Bravais) indices, layer count, vacuum thickness
 and termination shift, written out as a P1 CIF the input generators can read.
 Entry point `slab_builder/__init__.py`, dialog in `main_dialog.py`, the surface
-mathematics in `slab.py`.
+mathematics in `slab.py`. `cif_viewer_link.py` finds the CIF Viewer plugin's
+panel so its structure can be reused; plugin windows are namespaced per
+plugin, so `context.get_window()` cannot reach another plugin's dock.
 
 It builds structures only. Parsing calculation output is deliberately out of
 scope — do not add it.
