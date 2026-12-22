@@ -18,15 +18,25 @@ for any periodic DFT input generator.
   - the structure already open in the **CIF Viewer** plugin panel
 - **Any (hkl) surface** — the surface basis is built from the Miller indices, so
   a/b lie in the surface plane and c stacks it. Hexagonal Miller-Bravais indices
-  `(hkil)` are accepted and folded to `(hkl)` (i is fixed at −(h+k))
+  `(hkil)` are accepted for hexagonal axes (a = b, γ = 120°) and folded to
+  `(hkl)` (i is fixed at −(h+k)). Indices always refer to the cell being cut; if
+  you reduce the bulk to its primitive cell, the summary shows that cell
 - **Layers and vacuum** — repeat the surface cell, then add vacuum along the
-  surface normal, split evenly across both faces
+  surface normal, split evenly across both faces. One layer is one repeat of the
+  surface cell and can hold several atomic planes; the summary counts them
 - **Termination** — a shift slides the cut window through the bulk cell to expose
   a different plane. The window keeps a constant thickness, so the atom count
-  never changes as you scan terminations
+  never changes as you scan terminations. A cut that falls into an atomic plane
+  (within 0.01 Å) is moved just below it, so rounded or relaxed coordinates never
+  split a plane between the two faces. The summary names the composition of both
+  faces, and warns with a better shift if the cut splits a buckled layer
 - **c along the surface normal** (default) so the cell is orthogonal in the
   vacuum direction, or keep the original stacking vector
-- **Supercell** — a/b/c repeats of the finished slab
+- **Supercell** — a/b/c repeats of the finished slab. A c repeat also repeats the
+  vacuum, giving separate slabs; use Layers for a thicker one
+- **Bulk check** — problems of the bulk structure are shown in red. If only its
+  asymmetric unit could be read, saving asks first and the CIF carries the
+  warning as a comment
 - **CIF output** — save or copy a P1 CIF; the geometry round-trips through the
   reader exactly
 
@@ -52,7 +62,10 @@ file directly never needs it.
 **Structure → Slab Builder...**
 
 Load a bulk structure, set the Miller indices, layers and vacuum, check the
-summary (atom count, cell, surface area, slab thickness), then **Save CIF...**.
+summary (atom count, cell, surface area, slab thickness, faces), then **Save CIF...**.
+Saving, copying and **Show in 3D view** read the bulk again, so they use the file or
+the CIF Viewer structure as it is at that moment. The slab is drawn in the 3D view
+by itself only after you change something in the dialog.
 Feed that CIF to the VASP, Quantum ESPRESSO or CP2K input generator plugins.
 
 ## Shared modules

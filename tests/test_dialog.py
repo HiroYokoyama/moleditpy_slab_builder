@@ -288,7 +288,8 @@ def test_dropped_cif_path_picks_the_cif():
     from slab_builder.main_dialog import dropped_cif_path
 
     assert dropped_cif_path(_FakeMime(["/tmp/a.txt", "/tmp/b.CIF"])) == "/tmp/b.CIF"
-    assert dropped_cif_path(_FakeMime(["/tmp/c.mmcif"])) == "/tmp/c.mmcif"
+    # mmCIF tags (_cell.length_a) are not read, so the file is not offered as one.
+    assert dropped_cif_path(_FakeMime(["/tmp/c.mmcif"])) == ""
     assert dropped_cif_path(_FakeMime(["/tmp/a.xyz"])) == ""
     assert dropped_cif_path(None) == ""
 

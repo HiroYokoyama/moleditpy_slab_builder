@@ -98,15 +98,24 @@ def initialize(context):
         return {"settings": dict(current_settings)}
 
     def load_state(data):
+        global _dialog_opened
         if not isinstance(data, dict):
             return
         saved = data.get("settings")
         if isinstance(saved, dict):
+            # From the defaults, so nothing of the previous project is left in a key
+            # this one does not have.
+            current_settings.clear()
+            current_settings.update(get_default_settings())
             current_settings.update(saved)
+            # The next save must write them back even if the dialog is never opened.
+            _dialog_opened = True
             dlg = context.get_window(WINDOW_ID)
             if dlg is not None:
                 try:
-                    dlg.apply_settings(current_settings)
+                    # A closed dialog stays registered; it is replaced when reopened.
+                    if dlg.isVisible():
+                        dlg.apply_settings(dict(current_settings))
                 except Exception as exc:  # pragma: no cover - host API guard
                     logging.warning("%s: could not apply loaded state: %s", PLUGIN_NAME, exc)
 
