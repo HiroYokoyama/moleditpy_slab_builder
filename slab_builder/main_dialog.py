@@ -6,7 +6,7 @@ import html
 import logging
 import os
 import textwrap
-from dataclasses import replace
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
@@ -479,10 +479,20 @@ class SlabBuilderDialog(QDialog):
 
     def _notes_on(self, bulk):
         """Warnings about a bulk cell, kept until the bulk changes (they are slow)."""
-        key = (cell_key(bulk), bulk.space_group, bulk.symmetry_operations)
+        key = cell_key(bulk) + tuple(
+            getattr(bulk, field.name)
+            for field in fields(bulk)
+            if field.name not in ("lattice", "atoms")
+        )
         if self._bulk_notes is None or self._bulk_notes.key != key:
             warnings = structure_warnings(bulk)
+            # Older shared modules have no Cell.incomplete; there only the text tells.
+            flag = getattr(bulk, "incomplete", None)
             incomplete = [text for text in warnings if "asymmetric unit" in text]
+            if flag is False:
+                incomplete = []
+            elif flag and not incomplete:
+                incomplete = ["Only the asymmetric unit of the bulk could be read."]
             if not incomplete:
                 incomplete = self._missing_sites(bulk)
                 warnings = incomplete + warnings
@@ -581,16 +591,30 @@ class SlabBuilderDialog(QDialog):
         self._slab_error = ""
         self._incomplete = built.notes.incomplete
         self.summary_label.setText(summary)
-        self.preview.setPlainText(cif_comment(self._incomplete) + write_cif(self._slab))
+        self.preview.setPlainText(self._cif_text())
         self.save_button.setEnabled(True)
         self.copy_button.setEnabled(True)
         if self._edited:
             self.auto_preview(self._slab)
 
+    def _cif_text(self) -> str:
+        """The slab as CIF, with a comment on what the bulk was missing."""
+        # write_cif puts its own warning into a cell marked incomplete.
+        marked = getattr(self._slab, "incomplete", False)
+        notes = [] if marked else list(self._incomplete)
+        vacancies = getattr(self._slab, "vacancies_dropped", 0)
+        if vacancies:
+            notes.append(
+                f"{vacancies} vacancy site(s) of the bulk hold no atom and were left out."
+            )
+        return cif_comment(notes) + write_cif(self._slab)
+
     def _refresh(self) -> None:
         """Rebuild before the slab is used: the file or the viewer may have changed."""
         before = None if self._slab is None else cell_key(self._slab)
         edited, self._edited = self._edited, False
+        # Some drives keep times to 2 s only, so a rewritten file can look the same.
+        self._file_cache = None
         try:
             self.update_preview()
         finally:
@@ -635,7 +659,7 @@ class SlabBuilderDialog(QDialog):
         if cut.better_shift is not None:
             warnings.append(
                 f"The cut runs through a gap of only {cut.cut_gap:.2f} A, while the widest "
-                f"gap between planes is {cut.widest_gap:.2f} A. A buckled layer may be "
+                f"gap between planes is {cut.widest_gap:.2f} A. A layer may be "
                 "split between the two faces. Termination shift "
                 f"{cut.better_shift:.3f} cuts the next wide gap."
             )
@@ -651,7 +675,8 @@ class SlabBuilderDialog(QDialog):
                     "'Put c along the surface normal' to keep the bulk."
                 )
         lines += [
-            f'<span style="color:#d32f2f">{html.escape(text, quote=False)}</span>' for text in warnings
+            f'<span style="color:#d32f2f">{html.escape(text, quote=False)}</span>'
+            for text in warnings
         ]
         return "<br>".join(lines)
 
@@ -729,13 +754,14 @@ class SlabBuilderDialog(QDialog):
             )
             return
         if self._incomplete:
-            # The slab is written as P 1, so no later program can notice this.
+            # The slab is written as P 1, so most later programs cannot notice this.
             answer = QMessageBox.question(
                 self,
                 "Slab Builder",
                 "\n".join(self._incomplete)
                 + "\n\nAtoms of the crystal are missing from this slab, and "
-                "the saved file is P 1, so no program reading it can tell. Save it anyway?",
+                "the saved file is P 1, so most programs reading it cannot tell. "
+                "Save it anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -749,7 +775,7 @@ class SlabBuilderDialog(QDialog):
             return
         try:
             with open(path, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(cif_comment(self._incomplete) + write_cif(self._slab))
+                handle.write(self._cif_text())
         except OSError as exc:
             QMessageBox.critical(
                 self, "Slab Builder", f"Could not write the file:\n{exc}"

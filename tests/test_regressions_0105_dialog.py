@@ -3,7 +3,7 @@
 import os
 import sys
 import types
-from dataclasses import replace
+from dataclasses import dataclass, fields, replace
 
 import numpy as np
 import pytest
@@ -148,7 +148,8 @@ def test_a_slab_of_the_asymmetric_unit_is_flagged(
     dialog.save_cif()
     saved = target.read_text(encoding="utf-8")
     assert saved == dialog.preview.toPlainText()
-    assert saved.startswith("# WARNING")
+    # Once: newer shared modules write a warning of their own.
+    assert saved.count("# WARNING") == 1
     assert "asymmetric" in saved
     assert saved.isascii()
     # The comment does not disturb a reader.
@@ -183,6 +184,40 @@ def test_other_structure_warnings_are_shown_too(open_dialog, write):
     dialog = open_dialog(write(text))
     assert "closer than 0.6 A" in dialog.summary_label.text()
     assert dialog.preview.toPlainText().startswith("data_")
+
+
+@dataclass(frozen=True)
+class MarkedCell(cm.Cell):
+    """A cell as newer shared modules give it; the present ones lack the fields."""
+
+    vacancies_dropped: int = 0
+    incomplete: bool = False
+
+
+@pytest.mark.parametrize("incomplete", [True, False])
+def test_a_cell_marked_by_the_shared_reader_is_believed(
+    open_dialog, write, monkeypatch, incomplete
+):
+    original = main_dialog.parse_cif_file
+
+    def parse(path, expand=True):
+        cell = original(path, expand=expand)
+        values = {field.name: getattr(cell, field.name) for field in fields(cm.Cell)}
+        values.update(vacancies_dropped=3, incomplete=incomplete)
+        return MarkedCell(**values)
+
+    monkeypatch.setattr(main_dialog, "parse_cif_file", parse)
+    monkeypatch.setattr(main_dialog, "structure_warnings", lambda cell: [])
+    dialog = open_dialog(write(CUBIC_CIF), supercell=[2, 1, 1])
+    assert dialog._slab.incomplete is incomplete
+    assert dialog._slab.vacancies_dropped == 3
+    assert bool(dialog._incomplete) is incomplete
+    # The mark itself is written by the shared write_cif, not by the dialog.
+    comments = [
+        line for line in dialog.preview.toPlainText().splitlines() if line.startswith("#")
+    ]
+    assert sum("vacancy" in line for line in comments) == 1
+    assert sum("asymmetric unit of the bulk" in line for line in comments) == 0
 
 
 # -- Miller indices ---------------------------------------------------------
@@ -279,6 +314,19 @@ def test_save_copy_and_show_use_the_file_as_it_is_now(
     write(p1_cif("Cu"))
     dialog.preview_in_3d()
     assert set(drawn[-1][0].elements) == {"Cu"}
+
+
+def test_saving_reads_the_file_even_if_its_time_did_not_change(
+    open_dialog, write, save_to
+):
+    target, _, _ = save_to
+    path = write(p1_cif("Fe"))
+    stamp = os.stat(path)
+    dialog = open_dialog(path)
+    write(p1_cif("Co"))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    dialog.save_cif()
+    assert set(cm.parse_cif(target.read_text(encoding="utf-8")).elements) == {"Co"}
 
 
 def test_save_uses_the_structure_the_viewer_shows_now(open_dialog, save_to):

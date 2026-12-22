@@ -4,6 +4,7 @@ import math
 import os
 import sys
 from collections import Counter
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -182,6 +183,53 @@ def test_alternating_hcp_planes_at_the_limit_are_no_warning():
     for shift in (0.0, 0.2, 0.5, 0.8):
         slab = sl.build_slab(bulk, (1, 0, 0), layers=3, shift=shift)
         assert sl.cut_info(bulk, slab, (1, 0, 0), 3, shift).better_shift is None
+
+
+@pytest.mark.parametrize("shift", [0.0, 0.5])
+def test_the_standard_cut_of_a_corundum_oxide_is_no_warning(shift):
+    """Cr2O3 (0001) ends in single Cr planes 0.39 A apart; the wider gaps are polar."""
+    chromium = [0.3475, 0.1525, 0.8475, 0.6525]
+    oxygen = [(0.305, 0, 0.25), (0, 0.305, 0.25), (0.695, 0.695, 0.25)]
+    oxygen += [(-x, -y, -z) for x, y, z in oxygen]
+    sites = [("Cr", (0, 0, z)) for z in chromium] + [("O", site) for site in oxygen]
+    centring = [(0, 0, 0), (2 / 3, 1 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3)]
+    sites = [(el, np.add(site, move)) for move in centring for el, site in sites]
+    bulk = make_cell("Cr2O3", (4.958, 4.958, 13.594), (90.0, 90.0, 120.0), sites)
+    slab = sl.build_slab(bulk, (0, 0, 1), layers=1, shift=shift)
+    info = sl.cut_info(bulk, slab, (0, 0, 1), 1, shift)
+    assert (info.bottom, info.top) == ("Cr", "Cr")
+    assert info.cut_gap == pytest.approx(0.386, abs=1e-3)
+    assert info.better_shift is None
+
+
+def test_a_single_layer_centred_at_zero_is_not_taken_apart_silently():
+    sites = [("Mo", (0, 0, 0)), ("S", (1 / 3, 2 / 3, 0.078)), ("S", (1 / 3, 2 / 3, -0.078))]
+    bulk = make_cell("MoS2", (3.16, 3.16, 20.0), (90.0, 90.0, 120.0), sites)
+    slab = sl.build_slab(bulk, (0, 0, 1), layers=1)
+    info = sl.cut_info(bulk, slab, (0, 0, 1), 1, 0.0)
+    assert (info.bottom, info.top, info.better_shift) == ("Mo", "S", 0.5)
+    slab = sl.build_slab(bulk, (0, 0, 1), layers=1, shift=0.5)
+    info = sl.cut_info(bulk, slab, (0, 0, 1), 1, 0.5)
+    assert (info.bottom, info.top, info.better_shift) == ("S", "S", None)
+
+
+def test_a_bulk_without_layers_gets_no_warning_about_them():
+    rng = np.random.default_rng(1)
+    bulk = cube("glass", 20.0, [("Si", site) for site in rng.random((500, 3))])
+    for shift in (0.0, 0.3, 0.7):
+        slab = sl.build_slab(bulk, (1, 1, 0), layers=1, shift=shift)
+        info = sl.cut_info(bulk, slab, (1, 1, 0), 1, shift)
+        assert info.widest_gap < sl.PLANE_TOLERANCE
+        assert info.better_shift is None
+
+
+@pytest.mark.parametrize("miller", [(0, 0, 1), (2, 1, -1)])
+def test_the_slab_keeps_what_the_bulk_says_about_itself(miller):
+    bulk = replace(cube("NaCl", 5.64, NACL), ghosts_dropped=2, space_group="F m -3 m")
+    bulk = replace(bulk, atoms=tuple(replace(a, source_index=7) for a in bulk.atoms))
+    slab = sl.build_slab(bulk, miller, layers=2)
+    assert (slab.ghosts_dropped, slab.space_group, slab.source) == (2, None, "slab")
+    assert {atom.source_index for atom in slab.atoms} == {7}
 
 
 def test_contacts_across_a_missing_vacuum():

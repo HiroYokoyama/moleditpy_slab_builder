@@ -7,6 +7,7 @@ re-implemented here on numpy so the plugin needs no extra dependency.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
@@ -146,23 +147,18 @@ def _retile(cell: Cell, transformation: np.ndarray) -> Cell:
         for atom in cell.atoms:
             fract = wrap_fractional(np.asarray(atom.fract, dtype=float) @ inverse)
             atoms.append(
-                CellAtom(
-                    atom.label,
-                    atom.element,
-                    fract,
-                    fractional_to_cartesian(fract, lattice),
-                    atom.occupancy,
-                )
+                replace(atom, fract=fract, cart=fractional_to_cartesian(fract, lattice))
             )
         lengths, angles = lattice_parameters(lattice)
-        return Cell(
-            cell.name,
-            lengths,
-            angles,
-            lattice,
-            tuple(atoms),
+        # replace(), here and below: what the bulk says about itself (atoms missing,
+        # vacancies left out) must reach the slab, also in fields added later.
+        return replace(
+            cell,
+            lengths=lengths,
+            angles=angles,
+            lattice=lattice,
+            atoms=tuple(atoms),
             space_group=None,
-            source=cell.source,
         )
     span = int(np.abs(transformation).sum()) + 1
 
@@ -183,12 +179,10 @@ def _retile(cell: Cell, transformation: np.ndarray) -> Cell:
                         continue
                     seen.append(fract)
                     atoms.append(
-                        CellAtom(
-                            label=atom.label,
-                            element=atom.element,
+                        replace(
+                            atom,
                             fract=fract,
                             cart=fractional_to_cartesian(fract, lattice),
-                            occupancy=atom.occupancy,
                         )
                     )
 
@@ -200,14 +194,13 @@ def _retile(cell: Cell, transformation: np.ndarray) -> Cell:
         )
 
     lengths, angles = lattice_parameters(lattice)
-    return Cell(
-        name=cell.name,
+    return replace(
+        cell,
         lengths=lengths,
         angles=angles,
         lattice=lattice,
         atoms=tuple(atoms),
         space_group=None,
-        source=cell.source,
     )
 
 
@@ -343,17 +336,14 @@ def build_slab(
         # written agree; c is left alone, it already holds the vacuum.
         fract[:2] = wrap_fractional(fract[:2])
         atoms.append(
-            CellAtom(
-                label=atom.label,
-                element=atom.element,
-                fract=fract,
-                cart=fractional_to_cartesian(fract, slab_lattice),
-                occupancy=atom.occupancy,
+            replace(
+                atom, fract=fract, cart=fractional_to_cartesian(fract, slab_lattice)
             )
         )
 
     lengths, angles = lattice_parameters(slab_lattice)
-    return Cell(
+    return replace(
+        cell,
         name=f"{cell.name}_{''.join(str(int(index)) for index in miller)}",
         lengths=lengths,
         angles=angles,
@@ -405,6 +395,14 @@ def _heights(cell: Cell) -> np.ndarray:
     return np.array([float(np.dot(atom.cart, normal)) for atom in cell.atoms])
 
 
+def _is_polar(atoms, levels: np.ndarray, spacing: float, lower: float) -> bool:
+    """True if the elements of one repeat above ``lower`` have different mean heights."""
+    heights = {}
+    for atom, height in zip(atoms, np.mod(levels - lower + 1e-9, spacing)):
+        heights.setdefault(atom.element, []).append(float(height))
+    return bool(np.ptp([np.mean(values) for values in heights.values()]) > 0.05)
+
+
 def cut_info(
     bulk: Cell, slab: Cell, miller: Sequence[int], layers: int, shift: float
 ) -> CutInfo:
@@ -412,7 +410,8 @@ def cut_info(
 
     ``better_shift`` is set when the cut runs through a gap much narrower than the
     widest one (a buckled layer split between the two faces): the shift that cuts
-    the next wide gap below it.
+    the next wide gap below it.  Not for a non-polar cut whose only alternative is
+    polar: Cr2O3 (0 0 0 1) is rightly cut between two Cr planes 0.39 A apart.
     """
     indices = np.array(normalize_miller(miller), dtype=float)
     indices /= math.gcd(*(int(value) for value in indices))
@@ -436,13 +435,24 @@ def cut_info(
     better = None
     # hcp (1 0 -1 0) alternates d/3 and 2d/3, exactly the limit: rounding must not decide.
     wide = 0.5 * widest - 1e-3
-    if cut_gap < 0.5 and cut_gap < wide:
+    # Planes more than 4 A apart have vacuum between them: the "bulk" is a slab or a
+    # single layer (MoS2 centred at z = 0), which any other cut takes apart.
+    # Without any gap of note (glass, high indices) there are no layers to split.
+    narrow = cut_gap < 0.5 and widest > PLANE_TOLERANCE
+    if cut_gap < wide and (narrow or widest > 4.0):
         # h x + k y + l z of an atom is its height in units of the spacing.
         levels = np.array([np.dot(a.fract, indices) for a in bulk.atoms]) * spacing
         lower = _clean_cut(levels, spacing, (float(shift) % 1.0) * spacing)
         for depth, gap in zip(*_gaps_below(levels, spacing, lower)):
             if gap >= wide:
-                better = round(float((lower - depth - 0.5 * gap) / spacing % 1.0), 3)
+                middle = float(lower - depth - 0.5 * gap)
+                # Halves of a plane that noise has split are closer than 0.1 A.
+                if (
+                    cut_gap < 0.1
+                    or _is_polar(bulk.atoms, levels, spacing, lower)
+                    or not _is_polar(bulk.atoms, levels, spacing, middle)
+                ):
+                    better = round(middle / spacing % 1.0, 3) % 1.0
                 break
     return CutInfo(
         planes,
@@ -454,24 +464,32 @@ def cut_info(
     )
 
 
-def _closest_across(slab: Cell, stacking: np.ndarray, reach: float = 4.0) -> float:
+def _closest_across(slab: Cell, stacking: np.ndarray) -> float:
     """Shortest distance from the top of a slab to the bottom of the next one."""
     heights = _heights(slab)
     positions = np.array([atom.cart for atom in slab.atoms], dtype=float)
-    top = positions[heights >= heights.max() - reach]
-    bottom = positions[heights <= heights.min() + reach] + stacking
     # A far away third axis leaves only the in-plane images; the reduced basis
     # makes the nearest one a neighbour of the rounded one.
     a, b = np.asarray(slab.lattice, dtype=float)[:2]
     normal = np.cross(a, b)
-    basis, _ = lll_reduce([a, b, normal * (1000.0 / np.linalg.norm(normal))])
+    normal = normal / np.linalg.norm(normal)
+    basis, _ = lll_reduce([a, b, normal * 1000.0])
     inverse = np.linalg.inv(basis)
-    images = np.array(np.meshgrid(*[(-1, 0, 1)] * 3)).reshape(3, -1).T
+    images = np.array(np.meshgrid(*[(-1, 0, 1)] * 3)).reshape(3, -1).T @ basis
+    images = images[np.abs(images @ normal) < 500.0]
+
+    order = np.argsort(heights)
+    bottom = positions[order] + stacking
+    above = heights[order] + abs(float(np.dot(stacking, normal)))
     best = math.inf
-    for position in top:
-        delta = (bottom - position) @ inverse
-        delta -= np.round(delta)
-        vectors = (delta[:, None, :] + images[None, :, :]) @ basis
+    # From the facing atoms inwards, until the height difference alone is too much.
+    for index in order[::-1]:
+        near = int(np.searchsorted(above, heights[index] + best))
+        if near == 0:
+            break
+        delta = (bottom[:near] - positions[index]) @ inverse
+        vectors = (delta - np.round(delta)) @ basis
+        vectors = vectors[:, None, :] + images[None, :, :]
         best = min(best, float(np.linalg.norm(vectors, axis=2).min()))
     return best
 

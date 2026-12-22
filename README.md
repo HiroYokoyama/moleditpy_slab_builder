@@ -29,7 +29,8 @@ for any periodic DFT input generator.
   never changes as you scan terminations. A cut that falls into an atomic plane
   (within 0.01 Å) is moved just below it, so rounded or relaxed coordinates never
   split a plane between the two faces. The summary names the composition of both
-  faces, and warns with a better shift if the cut splits a buckled layer
+  faces, and warns with a better shift if the cut splits a buckled layer or
+  takes apart a bulk that is itself a slab or a single layer
 - **c along the surface normal** (default) so the cell is orthogonal in the
   vacuum direction, or keep the original stacking vector
 - **Supercell** — a/b/c repeats of the finished slab. A c repeat also repeats the
