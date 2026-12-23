@@ -2,6 +2,14 @@
 
 Earlier releases are documented in the GitHub release notes.
 
+## 0.10.6 — 2026-12-23
+
+### Wrong results
+
+- A slab of a crystal of which only the asymmetric unit could be read lost its
+  warning when it was shown in 3D and read from there by an input generator.
+  Affects 0.10.5. The generators need their versions of the same date or later.
+
 ## 0.10.5 — 2026-12-23
 
 The findings of a scan of the whole plugin (issue #13).
