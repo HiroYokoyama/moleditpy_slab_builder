@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import os
+import textwrap
+from dataclasses import fields, replace
+from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -36,6 +40,7 @@ from .cell_model import (
     make_supercell,
     parse_cif_file,
     primitive_cell,
+    structure_warnings,
     write_cif,
 )
 
@@ -43,8 +48,9 @@ SOURCE_CIF = "CIF file"
 SOURCE_VIEWER = "CIF Viewer panel (currently loaded)"
 SOURCES = (SOURCE_CIF, SOURCE_VIEWER)
 
-#: Suffixes accepted by drag and drop.  mmCIF uses .mmcif or .cif alike.
-CIF_SUFFIXES = (".cif", ".mmcif")
+#: Suffixes accepted by drag and drop.  Not .mmcif: such files hold Cartesian
+#: coordinates, which the reader refuses.
+CIF_SUFFIXES = (".cif",)
 
 
 def accept_drop_as_copy(event) -> bool:
@@ -71,6 +77,27 @@ def dropped_cif_path(mime) -> str:
         if path and os.path.splitext(path)[1].lower() in CIF_SUFFIXES:
             return path
     return ""
+
+
+def cif_comment(messages) -> str:
+    """CIF comment lines (plain ASCII, ignored by every reader) for the messages."""
+    lines = []
+    for message in messages:
+        text = f"WARNING: {message}".replace("\u2014", "-")
+        text = text.encode("ascii", "replace").decode("ascii")
+        lines += [f"# {line}" for line in textwrap.wrap(text, 76)]
+    return "".join(line + "\n" for line in lines)
+
+
+def cell_key(cell) -> tuple:
+    """Identifies the contents of a cell, to tell whether it changed."""
+    return (
+        cell.name,
+        cell.lattice.tobytes(),
+        tuple(
+            (atom.element, atom.occupancy, atom.fract.tobytes()) for atom in cell.atoms
+        ),
+    )
 
 
 def default_settings() -> dict:
@@ -110,6 +137,13 @@ class SlabBuilderDialog(QDialog):
         self.setAcceptDrops(True)
         self._updating = False
         self._slab = None
+        self._slab_error = ""
+        self._incomplete = []
+        # Set by a change made in this dialog.  Until then nothing is drawn unasked:
+        # that would replace the molecule the user is working on.
+        self._edited = False
+        self._file_cache = None
+        self._bulk_notes = None
         self._preview_actors = []
         self._auto_previewed_key = None
 
@@ -147,9 +181,12 @@ class SlabBuilderDialog(QDialog):
         self.auto_preview_check = QCheckBox("Show automatically")
         self.auto_preview_check.setChecked(True)
         self.auto_preview_check.setToolTip(
-            "Draw the slab in the 3D view as soon as it changes, so the surface, "
-            "layer count and vacuum can be judged by eye."
+            "Draw the slab in the 3D view as soon as you change something here, so the "
+            "surface, layer count and vacuum can be judged by eye.\n"
+            "The slab then becomes MoleditPy's current molecule."
         )
+        self.bonds_check.toggled.connect(self._on_edit)
+        self.auto_preview_check.toggled.connect(self._on_edit)
         preview_layout.addWidget(self.preview_3d_button)
         preview_layout.addWidget(self.clear_preview_button)
         preview_layout.addWidget(self.bonds_check)
@@ -171,7 +208,6 @@ class SlabBuilderDialog(QDialog):
         layout.addWidget(buttons)
 
         self.apply_settings(self.persistent_settings)
-        self.update_preview()
 
     # -- widgets ----------------------------------------------------------
 
@@ -190,8 +226,12 @@ class SlabBuilderDialog(QDialog):
         self.cif_edit.setPlaceholderText("Path to a .cif file")
         load_button = QPushButton("Load CIF...")
         load_button.clicked.connect(self._browse_cif)
+        reload_file_button = QPushButton("Reload")
+        reload_file_button.setToolTip("Read the file again after it changed on disk.")
+        reload_file_button.clicked.connect(self._reload)
         row.addWidget(self.cif_edit, 1)
         row.addWidget(load_button)
+        row.addWidget(reload_file_button)
         form.addRow("File:", self.cif_widget)
 
         self.viewer_widget = QWidget()
@@ -202,7 +242,7 @@ class SlabBuilderDialog(QDialog):
         )
         self.viewer_label.setWordWrap(True)
         reload_button = QPushButton("Reload")
-        reload_button.clicked.connect(self.update_preview)
+        reload_button.clicked.connect(self._reload)
         viewer_row.addWidget(self.viewer_label, 1)
         viewer_row.addWidget(reload_button)
         form.addRow("", self.viewer_widget)
@@ -222,9 +262,9 @@ class SlabBuilderDialog(QDialog):
         form.addRow("", self.primitive_check)
 
         self.source_combo.currentTextChanged.connect(self._on_source_changed)
-        self.cif_edit.textChanged.connect(self.update_preview)
-        self.expand_check.toggled.connect(self.update_preview)
-        self.primitive_check.toggled.connect(self.update_preview)
+        self.cif_edit.textChanged.connect(self._on_edit)
+        self.expand_check.toggled.connect(self._on_edit)
+        self.primitive_check.toggled.connect(self._on_edit)
         return box
 
     def _build_slab_box(self) -> QGroupBox:
@@ -245,10 +285,11 @@ class SlabBuilderDialog(QDialog):
         self.four_index_check = QCheckBox("(hkil)")
         self.four_index_check.setToolTip(
             "Hexagonal Miller-Bravais indices. i is fixed at -(h+k) and dropped, "
-            "so (1 0 -1 0) is the same surface as (1 0 0)."
+            "so (1 0 -1 0) is the same surface as (1 0 0).\n"
+            "Only for hexagonal axes: a = b, gamma = 120 degrees."
         )
         miller_layout.addWidget(self.four_index_check)
-        self.i_label = QLabel("i: 0")
+        self.i_label = QLabel("")
         miller_layout.addWidget(self.i_label)
         miller_layout.addStretch(1)
         form.addRow("Miller indices:", miller_widget)
@@ -256,6 +297,11 @@ class SlabBuilderDialog(QDialog):
         self.layers_spin = QSpinBox()
         self.layers_spin.setRange(1, 100)
         self.layers_spin.setValue(6)
+        self.layers_spin.setToolTip(
+            "Repeats of the surface cell, not atomic planes.\n"
+            "One repeat is one (h k l) spacing of the cell being cut and can hold "
+            "several atomic planes; the summary below gives their number."
+        )
         form.addRow("Layers:", self.layers_spin)
 
         self.vacuum_spin = QDoubleSpinBox()
@@ -282,8 +328,8 @@ class SlabBuilderDialog(QDialog):
             spin.valueChanged.connect(self._on_miller_changed)
         self.four_index_check.toggled.connect(self._on_miller_changed)
         for widget in (self.layers_spin, self.vacuum_spin, self.shift_spin):
-            widget.valueChanged.connect(self.update_preview)
-        self.orthogonal_check.toggled.connect(self.update_preview)
+            widget.valueChanged.connect(self._on_edit)
+        self.orthogonal_check.toggled.connect(self._on_edit)
         return box
 
     def _build_supercell_box(self) -> QGroupBox:
@@ -294,9 +340,14 @@ class SlabBuilderDialog(QDialog):
             spin = QSpinBox()
             spin.setRange(1, 20)
             spin.setValue(1)
+            if axis == "c":
+                spin.setToolTip(
+                    "Repeats the finished slab together with its vacuum.\n"
+                    "For a thicker slab raise Layers instead."
+                )
             grid.addWidget(QLabel(f"{axis}:"), 0, column * 2)
             grid.addWidget(spin, 0, column * 2 + 1)
-            spin.valueChanged.connect(self.update_preview)
+            spin.valueChanged.connect(self._on_edit)
             self.repeat_spins.append(spin)
         return box
 
@@ -304,8 +355,14 @@ class SlabBuilderDialog(QDialog):
 
     def load_cif_path(self, path: str) -> None:
         """Point the dialog at a bulk CIF, switching the source over to match."""
-        self.source_combo.setCurrentText(SOURCE_CIF)
-        self.cif_edit.setText(str(path))
+        self._updating = True
+        try:
+            self.source_combo.setCurrentText(SOURCE_CIF)
+            self.cif_edit.setText(str(path))
+        finally:
+            self._updating = False
+        # Also when the path is the one already shown: the file may be a new one.
+        self._reload()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt naming
         """Accept a CIF dropped anywhere on this dialog (never on the host)."""
@@ -357,7 +414,12 @@ class SlabBuilderDialog(QDialog):
                 spin.setValue(max(1, int(value)))
         finally:
             self._updating = False
-        self._on_source_changed(self.source_combo.currentText())
+        self._show_source_widgets()
+        self._show_i_index()
+        # The user changed nothing yet, so the 3D view stays as it is.
+        self._edited = False
+        self._auto_previewed_key = None
+        self.update_preview()
 
     def read_settings(self) -> dict:
         return {
@@ -387,6 +449,7 @@ class SlabBuilderDialog(QDialog):
 
     def load_bulk(self):
         """The bulk cell for the current source. Raises ValueError on failure."""
+        expand = self.expand_check.isChecked()
         if self.source_combo.currentText() == SOURCE_VIEWER:
             dock = self.get_cif_viewer() if self.get_cif_viewer is not None else None
             if dock is None:
@@ -394,70 +457,228 @@ class SlabBuilderDialog(QDialog):
                     "The CIF Viewer panel is not open. Open it from View > CIF Viewer "
                     "Panel, or choose the CIF file source."
                 )
-            return cell_from_viewer_structure(
-                getattr(dock, "structure", None),
-                expand_asymmetric=self.expand_check.isChecked(),
-            )
+            structure = getattr(dock, "structure", None)
+            bulk = cell_from_viewer_structure(structure, expand_asymmetric=expand)
+            if not getattr(structure, "is_asymmetric_unit_only", False):
+                # The viewer expanded it already.  Left at 1 ("no operations found")
+                # a complete cell would be reported as its asymmetric unit.
+                bulk = replace(bulk, symmetry_operations=2)
+            return bulk
 
         path = self.cif_edit.text().strip()
         if not path:
             raise ValueError("Choose a CIF file first.")
         if not os.path.isfile(path):
             raise ValueError(f"CIF file not found:\n{path}")
-        return parse_cif_file(path, expand=self.expand_check.isChecked())
+        # Reading a large CIF takes seconds; do it once, not at every spin step.
+        status = os.stat(path)
+        key = (path, status.st_mtime_ns, status.st_size, expand)
+        if self._file_cache is None or self._file_cache[0] != key:
+            self._file_cache = (key, parse_cif_file(path, expand=expand))
+        return self._file_cache[1]
 
-    def build_slab(self):
+    def _notes_on(self, bulk):
+        """Warnings about a bulk cell, kept until the bulk changes (they are slow)."""
+        key = cell_key(bulk) + tuple(
+            getattr(bulk, field.name)
+            for field in fields(bulk)
+            if field.name not in ("lattice", "atoms")
+        )
+        if self._bulk_notes is None or self._bulk_notes.key != key:
+            warnings = structure_warnings(bulk)
+            # Older shared modules have no Cell.incomplete; there only the text tells.
+            flag = getattr(bulk, "incomplete", None)
+            incomplete = [text for text in warnings if "asymmetric unit" in text]
+            if flag is False:
+                incomplete = []
+            elif flag and not incomplete:
+                incomplete = ["Only the asymmetric unit of the bulk could be read."]
+            if not incomplete:
+                incomplete = self._missing_sites(bulk)
+                warnings = incomplete + warnings
+            self._bulk_notes = SimpleNamespace(
+                key=key,
+                warnings=warnings,
+                incomplete=incomplete,
+                primitive=None,
+                reduced=False,
+            )
+        return self._bulk_notes
+
+    def _missing_sites(self, bulk):
+        """The warning for expansion switched off in a CIF that names no space group."""
+        if self.expand_check.isChecked():
+            return []
+        if self.source_combo.currentText() == SOURCE_VIEWER:
+            missing = bulk.symmetry_operations == 0
+        else:
+            try:
+                full = parse_cif_file(self.cif_edit.text().strip(), expand=True)
+            except (ValueError, OSError):
+                return []
+            missing = len(full.atoms) > len(bulk.atoms)
+        if not missing:
+            return []
+        return [
+            "Symmetry expansion is switched off, so only the asymmetric unit of the "
+            "bulk is used. That is not the full crystal."
+        ]
+
+    def _build(self):
+        """The slab for the current settings, with what the summary says about it."""
         bulk = self.load_bulk()
+        notes = self._notes_on(bulk)
+        cut_from, reduced = bulk, False
         if self.primitive_check.isChecked():
-            bulk = primitive_cell(bulk)
-        built = slab_module.build_slab(
-            bulk,
-            miller=self.miller(),
+            if notes.primitive is None:
+                notes.primitive = primitive_cell(bulk)
+                notes.reduced = notes.primitive is not bulk
+            cut_from, reduced = notes.primitive, notes.reduced
+        miller = self.miller()
+        if self.four_index_check.isChecked() and not slab_module.is_hexagonal(cut_from):
+            a, b, _ = cut_from.lengths
+            raise ValueError(
+                "(hkil) needs hexagonal axes (a = b, alpha = beta = 90, gamma = 120), but "
+                f"the cell being cut has a={a:.4f} b={b:.4f} A, "
+                "alpha={:.2f} beta={:.2f} gamma={:.2f}. ".format(*cut_from.angles)
+                + (
+                    "Untick 'Reduce the bulk to its primitive cell' or (hkil)."
+                    if reduced
+                    else "Untick (hkil) and give (h k l) for this cell."
+                )
+            )
+        single = slab_module.build_slab(
+            cut_from,
+            miller=miller,
             layers=self.layers_spin.value(),
             vacuum=self.vacuum_spin.value(),
             shift=self.shift_spin.value(),
             orthogonal_c=self.orthogonal_check.isChecked(),
         )
         repeats = [spin.value() for spin in self.repeat_spins]
-        return make_supercell(built, repeats)
+        return SimpleNamespace(
+            cell=make_supercell(single, repeats),
+            single=single,
+            cut_from=cut_from,
+            reduced=reduced,
+            miller=miller,
+            notes=notes,
+        )
+
+    def build_slab(self):
+        return self._build().cell
 
     def update_preview(self, *_args) -> None:
+        """Rebuild the slab and its summary; draw it if the user edited something."""
         if self._updating:
             return
         self.persistent_settings.update(self.read_settings())
-        if self.mark_modified is not None:
-            try:
-                self.mark_modified()
-            except Exception:  # pragma: no cover - host API guard
-                pass
-
         try:
-            self._slab = self.build_slab()
+            built = self._build()
+            summary = self._describe(built)
         except (ValueError, OSError) as exc:
             self._slab = None
+            self._slab_error = str(exc)
+            self._incomplete = []
             self.clear_3d_preview()
-            self._auto_previewed_key = None
-            self.summary_label.setText(f"<b>{exc}</b>")
+            self.summary_label.setText(f"<b>{html.escape(str(exc), quote=False)}</b>")
             self.preview.setPlainText(f"# {exc}")
             self.save_button.setEnabled(False)
+            self.copy_button.setEnabled(False)
             return
 
-        self.summary_label.setText(self._describe(self._slab))
-        self.preview.setPlainText(write_cif(self._slab))
+        self._slab = built.cell
+        self._slab_error = ""
+        self._incomplete = built.notes.incomplete
+        self.summary_label.setText(summary)
+        self.preview.setPlainText(self._cif_text())
         self.save_button.setEnabled(True)
-        self.auto_preview(self._slab)
+        self.copy_button.setEnabled(True)
+        if self._edited:
+            self.auto_preview(self._slab)
 
-    def _describe(self, cell) -> str:
+    def _cif_text(self) -> str:
+        """The slab as CIF, with a comment on what the bulk was missing."""
+        # write_cif puts its own warning into a cell marked incomplete.
+        marked = getattr(self._slab, "incomplete", False)
+        notes = [] if marked else list(self._incomplete)
+        vacancies = getattr(self._slab, "vacancies_dropped", 0)
+        if vacancies:
+            notes.append(
+                f"{vacancies} vacancy site(s) of the bulk hold no atom and were left out."
+            )
+        return cif_comment(notes) + write_cif(self._slab)
+
+    def _refresh(self) -> None:
+        """Rebuild before the slab is used: the file or the viewer may have changed."""
+        before = None if self._slab is None else cell_key(self._slab)
+        edited, self._edited = self._edited, False
+        # Some drives keep times to 2 s only, so a rewritten file can look the same.
+        self._file_cache = None
+        try:
+            self.update_preview()
+        finally:
+            self._edited = edited
+        # Unchanged means already drawn, or cleared by the user: leave the 3D view.
+        if edited and self._slab is not None and cell_key(self._slab) != before:
+            self.auto_preview(self._slab)
+
+    def _describe(self, built) -> str:
+        cell, single = built.cell, built.single
+        layers, vacuum = self.layers_spin.value(), self.vacuum_spin.value()
+        shift = self.shift_spin.value()
         a, b, c = cell.lengths
         alpha, beta, gamma = cell.angles
         area = slab_module.surface_area(cell)
-        return (
-            f"{len(cell.atoms)} atoms<br>"
+        cut = slab_module.cut_info(built.cut_from, single, built.miller, layers, shift)
+        lines = [
+            f"{len(cell.atoms)} atoms",
             f"a={a:.4f} b={b:.4f} c={c:.4f} A, "
-            f"alpha={alpha:.2f} beta={beta:.2f} gamma={gamma:.2f} deg<br>"
+            f"alpha={alpha:.2f} beta={beta:.2f} gamma={gamma:.2f} deg",
             f"surface area = {area:.4f} A<sup>2</sup>, "
-            f"slab thickness = {slab_module.slab_thickness(cell):.4f} A"
-        )
+            f"slab thickness = {slab_module.slab_thickness(single):.4f} A",
+            f"{cut.planes} atomic plane(s) in {layers} layer(s); bottom face "
+            f"{html.escape(cut.bottom)}, top face {html.escape(cut.top)} (atoms within "
+            f"{slab_module.PLANE_TOLERANCE:g} A in height count as one plane)",
+        ]
+        if built.reduced:
+            cut_from = built.cut_from
+            lines.append(
+                "(h k l) refers to the primitive cell: "
+                "a={:.4f} b={:.4f} c={:.4f} A, ".format(*cut_from.lengths)
+                + "alpha={:.2f} beta={:.2f} gamma={:.2f} deg".format(*cut_from.angles)
+            )
+        slabs = self.repeat_spins[2].value()
+        if slabs > 1 and vacuum > 0:
+            lines.append(
+                f"The cell holds {slabs} separate slabs with vacuum between them; "
+                "raise Layers for a thicker slab."
+            )
+
+        warnings = list(built.notes.warnings)
+        if cut.better_shift is not None:
+            warnings.append(
+                f"The cut runs through a gap of only {cut.cut_gap:.2f} A, while the widest "
+                f"gap between planes is {cut.widest_gap:.2f} A. A layer may be "
+                "split between the two faces. Termination shift "
+                f"{cut.better_shift:.3f} cuts the next wide gap."
+            )
+        if vacuum < 3.0 and self.orthogonal_check.isChecked():
+            here, in_bulk = slab_module.boundary_contacts(
+                built.cut_from, single, built.miller, layers
+            )
+            if here < in_bulk - 0.05:
+                warnings.append(
+                    f"With {vacuum:g} A of vacuum, atoms come within {here:.2f} A of the "
+                    f"next slab along c ({in_bulk:.2f} A in the bulk), because c along "
+                    "the surface normal breaks the stacking. Add vacuum, or untick "
+                    "'Put c along the surface normal' to keep the bulk."
+                )
+        lines += [
+            f'<span style="color:#d32f2f">{html.escape(text, quote=False)}</span>'
+            for text in warnings
+        ]
+        return "<br>".join(lines)
 
     # -- output -----------------------------------------------------------
 
@@ -470,15 +691,7 @@ class SlabBuilderDialog(QDialog):
         """
         if cell is None or not self.auto_preview_check.isChecked():
             return
-        key = (
-            cell.name,
-            cell.lattice.tobytes(),
-            tuple(
-                (atom.element, atom.occupancy, atom.fract.tobytes())
-                for atom in cell.atoms
-            ),
-            self.bonds_check.isChecked(),
-        )
+        key = (cell_key(cell), self.bonds_check.isChecked())
         if key == self._auto_previewed_key:
             return
         try:
@@ -494,14 +707,16 @@ class SlabBuilderDialog(QDialog):
 
     def preview_in_3d(self) -> None:
         """Draw the current slab, box included, in MoleditPy's 3D view."""
+        self._refresh()
+        if self._slab is None:
+            QMessageBox.warning(self, "3D preview", self._slab_error)
+            return
+        bonds = self.bonds_check.isChecked()
         try:
-            cell = self._slab if self._slab is not None else self.build_slab()
             self._preview_actors = cell_preview.show_cell(
-                self.context,
-                cell,
-                self._preview_actors,
-                show_bonds=self.bonds_check.isChecked(),
+                self.context, self._slab, self._preview_actors, show_bonds=bonds
             )
+            self._auto_previewed_key = (cell_key(self._slab), bonds)
         except (ValueError, OSError, AttributeError, ImportError, RuntimeError) as exc:
             QMessageBox.warning(self, "3D preview", str(exc))
 
@@ -517,21 +732,41 @@ class SlabBuilderDialog(QDialog):
             self, "Open CIF", self.cif_edit.text(), "CIF files (*.cif);;All files (*)"
         )
         if path:
-            self.cif_edit.setText(path)
+            self.load_cif_path(path)
 
     def copy_cif(self) -> None:
         from PySide6.QtWidgets import QApplication
 
+        self._refresh()
+        if self._slab is None:
+            return
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self.preview.toPlainText())
 
     def save_cif(self) -> None:
+        self._refresh()
         if self._slab is None:
             QMessageBox.warning(
-                self, "Slab Builder", "There is no valid slab to write."
+                self,
+                "Slab Builder",
+                f"There is no valid slab to write.\n{self._slab_error}".strip(),
             )
             return
+        if self._incomplete:
+            # The slab is written as P 1, so most later programs cannot notice this.
+            answer = QMessageBox.question(
+                self,
+                "Slab Builder",
+                "\n".join(self._incomplete)
+                + "\n\nAtoms of the crystal are missing from this slab, and "
+                "the saved file is P 1, so most programs reading it cannot tell. "
+                "Save it anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         suggested = f"{self._slab.name}.cif"
         path, _ = QFileDialog.getSaveFileName(
             self, "Save the slab as CIF", suggested, "CIF files (*.cif);;All files (*)"
@@ -540,7 +775,7 @@ class SlabBuilderDialog(QDialog):
             return
         try:
             with open(path, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(write_cif(self._slab))
+                handle.write(self._cif_text())
         except OSError as exc:
             QMessageBox.critical(
                 self, "Slab Builder", f"Could not write the file:\n{exc}"
@@ -550,13 +785,38 @@ class SlabBuilderDialog(QDialog):
 
     # -- internals --------------------------------------------------------
 
-    def _on_source_changed(self, text: str) -> None:
-        self.cif_widget.setVisible(text == SOURCE_CIF)
-        self.viewer_widget.setVisible(text == SOURCE_VIEWER)
+    def _on_edit(self, *_args) -> None:
+        """A change made in this dialog: record it, rebuild and draw."""
+        if self._updating:
+            return
+        settings = {**self.persistent_settings, **self.read_settings()}
+        if settings != self.persistent_settings and self.mark_modified is not None:
+            try:
+                self.mark_modified()
+            except Exception:  # pragma: no cover - host API guard
+                pass
+        self._edited = True
         self.update_preview()
 
-    def _on_miller_changed(self, *_args) -> None:
+    def _reload(self, *_args) -> None:
+        self._file_cache = None
+        self._on_edit()
+
+    def _show_source_widgets(self) -> None:
+        text = self.source_combo.currentText()
+        self.cif_widget.setVisible(text == SOURCE_CIF)
+        self.viewer_widget.setVisible(text == SOURCE_VIEWER)
+
+    def _on_source_changed(self, *_args) -> None:
+        self._show_source_widgets()
+        self._on_edit()
+
+    def _show_i_index(self) -> None:
         h, k = self.miller_spins[0].value(), self.miller_spins[1].value()
-        self.i_label.setText(f"i: {-(h + k)}")
-        self.i_label.setVisible(self.four_index_check.isChecked())
-        self.update_preview()
+        four_index = self.four_index_check.isChecked()
+        self.i_label.setText(f"i: {-(h + k)}" if four_index else "")
+        self.i_label.setVisible(four_index)
+
+    def _on_miller_changed(self, *_args) -> None:
+        self._show_i_index()
+        self._on_edit()
