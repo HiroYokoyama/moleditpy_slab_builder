@@ -29,6 +29,18 @@ Each affected 0.10.4 and earlier.
   and Show in 3D view read the bulk again, loading the same file again works,
   and the CIF source has a Reload button.
 
+- Bulk structures read from a CIF (pinned moleditpy-periodic-shared 1.6.0).
+  Magnetic CIFs were read as the asymmetric unit only and lost atoms without a
+  warning; they are expanded now. A symmetry operation or atom row that cannot
+  be read stops with an error instead of being skipped. Mixed sites from the CIF
+  Viewer keep every element, and sites without a type symbol (HO1, CD1, Vac1)
+  are no longer read as the wrong element when the file gives the formula.
+- "Reduce the bulk to its primitive cell" removed real distortions of up to
+  0.1 A. The tolerance is 0.02 A now, so a cell with coordinates of only three
+  decimals may stay unreduced.
+- A slab shown in the 3D view became an isolated cluster in a vacuum box when an
+  input generator read it. The preview now carries its cell.
+
 ### Added
 
 - The summary names the composition of both faces, counts the atomic planes

@@ -48,8 +48,8 @@ SOURCE_CIF = "CIF file"
 SOURCE_VIEWER = "CIF Viewer panel (currently loaded)"
 SOURCES = (SOURCE_CIF, SOURCE_VIEWER)
 
-#: Suffixes accepted by drag and drop.  Not .mmcif: its _cell.length_a style tags
-#: are not read, so such a drop could only end in an error.
+#: Suffixes accepted by drag and drop.  Not .mmcif: such files hold Cartesian
+#: coordinates, which the reader refuses.
 CIF_SUFFIXES = (".cif",)
 
 
