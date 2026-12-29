@@ -2,6 +2,14 @@
 
 Earlier releases are documented in the GitHub release notes.
 
+## 0.10.7 — 2026-12-29
+
+### Fixed
+
+- MoleditPy now knows that the bonds of a cell drawn from its atoms come from the
+  distances alone: it no longer offers to optimize such a preview, and its analysis
+  takes the properties from the atoms (moleditpy-periodic-shared 1.6.3).
+
 ## 0.10.6 — 2026-12-23
 
 ### Wrong results
